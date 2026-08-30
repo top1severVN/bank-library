@@ -2,6 +2,7 @@
 -- ============================================
 -- bank.lua - Standalone DataStore Library
 -- Built with core ideas from teddy.lua v2.1
+-- v1.1 - bugfixes: load-failure protection, deep merge, del(), parallel BindToClose
 -- NO external dependency, all teddy logic is now private
 -- API: lowercase, short: get,set,add,sub,mul,div,has,save,load
 -- ============================================
@@ -70,6 +71,19 @@ local function deepCopy(t)
 	return c
 end
 
+local function deepMerge(base, data)
+	-- Ghi de base bang data, nhung khi ca hai deu la table thi tron sau,
+	-- giu lai key moi ma template bo sung o cac phien ban sau.
+	for k, v in pairs(data) do
+		if type(v) == "table" and type(base[k]) == "table" then
+			deepMerge(base[k], v)
+		else
+			base[k] = v
+		end
+	end
+	return base
+end
+
 local function getId(plr)
 	if typeof(plr) == "Instance" then
 		return plr.UserId
@@ -93,7 +107,7 @@ function bank.new(name, tpl)
 		while true do
 			task.wait(60)
 			for uid, meta in pairs(self.m) do
-				if meta.dirty then
+				if meta.dirty and not meta.loadFailed then
 					local plr = Players:GetPlayerByUserId(uid)
 					if plr then
 						self:save(plr)
@@ -110,12 +124,21 @@ function bank.new(name, tpl)
 	end)
 
 	game:BindToClose(function()
+		-- Save song song, retry ngan de kip trong gioi han 30s cua BindToClose
+		local pending = 0
 		for uid, _ in pairs(self.c) do
 			local plr = Players:GetPlayerByUserId(uid)
 			if plr then
-				self:save(plr)
+				pending += 1
+				task.spawn(function()
+					self:save(plr, { maxRetries = 2, backoff = false })
+					pending -= 1
+				end)
 			end
-			task.wait(0.3)
+		end
+		local t0 = os.clock()
+		while pending > 0 and os.clock() - t0 < 20 do
+			task.wait(0.1)
 		end
 	end)
 
@@ -137,10 +160,11 @@ function bank:_dsget(key)
 	end, ReqType.GetAsync, 5, true)
 end
 
-function bank:_dsupdate(key, transformFn)
+function bank:_dsupdate(key, transformFn, cfg)
+	cfg = cfg or {}
 	return withRetry(function()
 		return self.ds:UpdateAsync(key, transformFn)
-	end, ReqType.UpdateAsync, 5, true)
+	end, ReqType.UpdateAsync, cfg.maxRetries or 5, cfg.backoff == nil and true or cfg.backoff)
 end
 
 -- ============================================
@@ -151,17 +175,28 @@ function bank:load(plr)
 	if self.c[uid] then return self.c[uid] end
 
 	local ok, data = self:_dsget(tostring(uid))
-	local final
-	if ok and data and type(data) == "table" then
-		final = deepCopy(self.tpl)
-		for k,v in pairs(data) do final[k] = v end
+	local final = deepCopy(self.tpl)
+	local loadFailed = false
+
+	if ok then
+		if data and type(data) == "table" then
+			deepMerge(final, data)
+		end
+		-- ok + data nil = nguoi choi moi, dung template la dung
 	else
-		final = deepCopy(self.tpl)
+		-- Load that bai sau het retry: KHONG dung template nhu du lieu that.
+		-- Danh dau loadFailed de chan save, tranh ghi de du lieu cu cua nguoi choi.
+		loadFailed = true
 	end
 
 	self.c[uid] = final
-	self.m[uid] = { dirty = false }
-	self:_emit("load", plr, final)
+	self.m[uid] = { dirty = false, loadFailed = loadFailed }
+
+	if loadFailed then
+		self:_emit("loadfailed", plr)
+	else
+		self:_emit("load", plr, final)
+	end
 	return final
 end
 
@@ -193,11 +228,20 @@ end
 
 function bank:set(plr, k, v)
 	if k == nil then return false end
-	if v == nil then return self:has(plr, k) end
+	if v == nil then return self:del(plr, k) end
 	local c, uid = self:_get(plr)
 	c[k] = v
 	if self.m[uid] then self.m[uid].dirty = true end
 	self:_emit("set", plr, k, v)
+	return true
+end
+
+function bank:del(plr, k)
+	if k == nil then return false end
+	local c, uid = self:_get(plr)
+	c[k] = nil
+	if self.m[uid] then self.m[uid].dirty = true end
+	self:_emit("del", plr, k)
 	return true
 end
 
@@ -208,6 +252,7 @@ function bank:add(plr, k, n)
 	if type(c[k]) ~= "number" then c[k] = 0 end
 	c[k] = c[k] + n
 	if self.m[uid] then self.m[uid].dirty = true end
+	self:_emit("set", plr, k, c[k])
 	return c[k]
 end
 
@@ -218,6 +263,7 @@ function bank:sub(plr, k, n)
 	if type(c[k]) ~= "number" then c[k] = 0 end
 	c[k] = c[k] - n
 	if self.m[uid] then self.m[uid].dirty = true end
+	self:_emit("set", plr, k, c[k])
 	return c[k]
 end
 
@@ -228,6 +274,7 @@ function bank:mul(plr, k, n)
 	if type(c[k]) ~= "number" then c[k] = 0 end
 	c[k] = c[k] * n
 	if self.m[uid] then self.m[uid].dirty = true end
+	self:_emit("set", plr, k, c[k])
 	return c[k]
 end
 
@@ -239,20 +286,22 @@ function bank:div(plr, k, n)
 	if type(c[k]) ~= "number" then c[k] = 0 end
 	c[k] = c[k] / n
 	if self.m[uid] then self.m[uid].dirty = true end
+	self:_emit("set", plr, k, c[k])
 	return c[k]
 end
 
-function bank:save(plr)
+function bank:save(plr, cfg)
 	local uid = getId(plr)
 	local c = self.c[uid]
 	if not c then return false end
 	local meta = self.m[uid]
 	if not meta then return false end
+	if meta.loadFailed then return false end
 	if not meta.dirty then return true end
 	local dataToSave = deepCopy(c)
 	local ok, _ = self:_dsupdate(tostring(uid), function(old)
 		return dataToSave
-	end)
+	end, cfg)
 	if ok then
 		meta.dirty = false
 		self:_emit("save", plr, dataToSave)
